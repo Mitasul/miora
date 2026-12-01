@@ -92,159 +92,21 @@ def set_debug_mode(debug: bool):
     is_debug = debug
 
 
-# 修改原因：provider 轮转游标和锁表原来使用 defaultdict，会随着请求模型和虚拟优先级 key 无上限增长。
-# 修改方式：基于 OrderedDict 实现一个轻量 LRU 字典，访问时刷新顺序，写入后超过 maxsize 就淘汰最久未使用项。
-# 目的：不新增第三方依赖的前提下限制内存占用，并保留现有 dict 风格调用方式。
-class LRUDict(OrderedDict):
-    def __init__(self, maxsize=500):
-        super().__init__()
-        self._maxsize = maxsize
-
-    def __getitem__(self, key):
-        value = super().__getitem__(key)
-        self.move_to_end(key)
-        return value
-
-    def __setitem__(self, key, value):
-        if key in self:
-            self.move_to_end(key)
-        super().__setitem__(key, value)
-        if len(self) > self._maxsize:
-            self.popitem(last=False)
-
-    def get(self, key, default=None):
-        if key in self:
-            return self[key]
-        return default
-
-
-async def resolve_oauth_api_key(app: Optional["FastAPI"], api_key: Optional[str], channel_id: Optional[str] = None) -> Optional[str]:
-    """把指定渠道下的 OAuth key_id 解析成 access_token，静态 key 原样返回。"""
-    if not api_key or not channel_id or app is None:
-        return api_key
-    oauth_manager = getattr(app.state, "oauth_manager", None)
-    if oauth_manager is None:
-        return api_key
-    resolved = await oauth_manager.resolve(channel_id, api_key)
-    if resolved is not None:
-        from core.middleware import request_info
-        current_info = request_info.get()
-        if isinstance(current_info, dict):
-            current_info["_oauth_resolved"] = True
-            metadata_getter = getattr(oauth_manager, "get_credential_metadata", None)
-            metadata = metadata_getter(channel_id, api_key) if callable(metadata_getter) else None
-            if metadata:
-                current_info["_oauth_credential_metadata"] = metadata
-        return resolved
-    return api_key
-
+from core.handler_support import (
+    LRUDict,
+    _apply_final_outbound_interceptors_to_response,
+    _channel_stats_item_from_call,
+    _clone_request_data_for_channel_attempt,
+    _fill_failure_provider_info,
+    _flush_channel_stats_batch,
+    get_preference,
+    get_preference_value,
+    normalize_keepalive_interval,
+    normalize_stream_header_timeout,
+    resolve_oauth_api_key,
+)
 
 _resolve_oauth_api_key = resolve_oauth_api_key
-
-
-async def _apply_final_outbound_interceptors_to_response(
-    response: Response,
-    engine: str,
-    model: str,
-    provider: Dict[str, Any],
-    api_key_info: Dict[str, Any],
-    provider_enabled_plugins: Optional[List[str]],
-    key_enabled_plugins: Optional[List[str]],
-) -> Response:
-    """对最终 JSON 响应执行渠道出站和 Key 出站拦截器。"""
-    # 修改原因：结构化上游错误会先经过 handler 的 Key Rules，再由 openai_error_response 生成最终 JSONResponse；此时不能遗漏新增出站阶段。
-    # 修改方式：读取 JSONResponse 已渲染的 body，按 channel_outbound → key_outbound 顺序处理，再重新构造 JSONResponse。
-    # 目的：让不重试错误和重试耗尽错误在 Key Rules 之后、返回客户端之前仍执行出站拦截器。
-    if not isinstance(response, JSONResponse):
-        return response
-    try:
-        body = getattr(response, "body", b"")
-        if isinstance(body, bytes):
-            response_chunk = json.loads(body.decode("utf-8")) if body else None
-        elif isinstance(body, str):
-            response_chunk = json.loads(body) if body else None
-        else:
-            return response
-        if response_chunk is None:
-            return response
-
-        from core.plugins.interceptors import apply_channel_outbound_interceptors, apply_key_outbound_interceptors
-        response_chunk = await apply_channel_outbound_interceptors(
-            response_chunk, engine, model, provider, is_stream=False, enabled_plugins=provider_enabled_plugins
-        )
-        response_chunk = await apply_key_outbound_interceptors(
-            response_chunk, engine, model, api_key_info, is_stream=False, enabled_plugins=key_enabled_plugins
-        )
-        headers = {
-            key: value for key, value in dict(response.headers).items()
-            if str(key).lower() != "content-length"
-        }
-        return JSONResponse(status_code=response.status_code, content=response_chunk, headers=headers)
-    except Exception as outbound_err:
-        logger.error(f"Final outbound interceptors error: {outbound_err}")
-        return response
-
-
-def _fill_failure_provider_info(
-    current_info: Dict[str, Any],
-    provider_name: Optional[str],
-    request_model_name: str,
-) -> None:
-    # 修改原因：错误路径过去只记录成功请求中的 provider 和 model，导致 500 日志显示“未知”或“-”。
-    # 修改方式：在失败统计写入前统一补齐最后尝试的 provider、缺失的 provider_id 和缺失的 model。
-    # 目的：让不重试错误和所有重试耗尽错误都能在日志中定位最后失败渠道与请求模型。
-    provider_value = provider_name if provider_name else None
-    current_info["provider"] = provider_value
-    if not current_info.get("provider_id"):
-        current_info["provider_id"] = provider_value
-    if not current_info.get("model"):
-        current_info["model"] = request_model_name
-
-
-def _channel_stats_item_from_call(args: tuple, kwargs: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """把 update_channel_stats 的调用参数转换为批量写入所需的字典。"""
-    # 修改原因：consumer 收到的是旧函数签名的 *args/**kwargs，批量写入函数需要结构化条目。
-    # 修改方式：兼容当前调用方使用的前四个位置参数，以及 success/provider_api_key 关键字参数。
-    # 目的：保持 _fire_and_forget_channel_stats 对外签名不变，同时让内部可以批量落库。
-    required_names = ("request_id", "provider", "model", "api_key", "success")
-    values: Dict[str, Any] = {}
-    for index, name in enumerate(required_names):
-        if len(args) > index:
-            values[name] = args[index]
-        elif name in kwargs:
-            values[name] = kwargs[name]
-        else:
-            return None
-    values["provider_api_key"] = args[5] if len(args) > 5 else kwargs.get("provider_api_key")
-    return values
-
-
-async def _flush_channel_stats_batch(batch: List[tuple]) -> None:
-    """批量刷新 channel stats，非标准调用回退到原函数逐条执行。"""
-    # 修改原因：生产路径传入 core.stats.update_channel_stats，可以合并为一次批量写入；测试或扩展路径可能传入其他可调用对象。
-    # 修改方式：只把标准 update_channel_stats 调用转换为 batch_update_channel_stats，其余调用仍逐条 await 原函数。
-    # 目的：在修复生产协程泄漏和 SQLite 写放大的同时，不破坏旧的可调用参数兼容性。
-    batch_items: List[Dict[str, Any]] = []
-    fallback_calls: List[tuple] = []
-    for func, args, kwargs in batch:
-        if func is update_channel_stats:
-            item = _channel_stats_item_from_call(args, kwargs)
-            if item is not None:
-                batch_items.append(item)
-                continue
-        fallback_calls.append((func, args, kwargs))
-
-    if batch_items:
-        try:
-            await batch_update_channel_stats(batch_items)
-        except Exception as e:
-            logger.error(f"Error updating channel stats (batch): {e}")
-
-    for func, args, kwargs in fallback_calls:
-        try:
-            await func(*args, **kwargs)
-        except Exception as e:
-            logger.error(f"Error updating channel stats: {str(e)}")
 
 
 def fire_and_forget_channel_stats(update_channel_stats_func: Callable, *args, **kwargs) -> None:
@@ -265,9 +127,6 @@ _fire_and_forget_channel_stats = fire_and_forget_channel_stats
 def _ensure_consumer_started() -> None:
     """确保 channel stats 常驻 consumer 已经启动。"""
     global _channel_stats_consumer_started, _channel_stats_flush_event
-    # 修改原因：请求路径是同步函数，不能 await 启动后台任务，也不能为每条统计创建新任务。
-    # 修改方式：在存在 running loop 时创建一个常驻 consumer，并复用同一 loop 上的唤醒事件。
-    # 目的：既保持调用方无需修改，又避免启动或关闭阶段没有事件循环时抛出异常。
     if _channel_stats_consumer_started:
         return
     try:
@@ -280,11 +139,8 @@ def _ensure_consumer_started() -> None:
 
 
 async def _channel_stats_consumer() -> None:
-    """常驻后台任务：每 2 秒或攒满 50 条时批量写入。"""
+    """常驻后台任务：每 1 秒或攒满批次时批量写入。"""
     global _channel_stats_consumer_started, _channel_stats_flush_event
-    # 修改原因：SQLite 写入需要串行化，逐请求后台协程会在锁等待时消耗大量内存。
-    # 修改方式：consumer 按固定批量从 deque 取出统计项，并调用 batch_update_channel_stats 一次提交多条。
-    # 目的：降低协程数量、事务次数和 fsync 次数，同时在任务取消时尽量 flush 剩余统计。
     try:
         while True:
             try:
@@ -317,123 +173,6 @@ async def _channel_stats_consumer() -> None:
     finally:
         _channel_stats_consumer_started = False
         _channel_stats_flush_event = None
-
-
-def get_preference_value(provider_timeouts: Dict[str, Any], original_model: str) -> Optional[int]:
-    """
-    根据模型名获取偏好值（如超时时间）
-    
-    Args:
-        provider_timeouts: 偏好配置字典
-        original_model: 原始模型名
-        
-    Returns:
-        偏好值，如果未找到则返回 None
-    """
-    timeout_value = None
-    original_model = original_model.lower()
-    if original_model in provider_timeouts:
-        timeout_value = provider_timeouts[original_model]
-    else:
-        # 尝试模糊匹配模型
-        for timeout_model in provider_timeouts:
-            if timeout_model != "default" and timeout_model.lower() in original_model.lower():
-                timeout_value = provider_timeouts[timeout_model]
-                break
-        else:
-            # 如果模糊匹配失败，使用渠道的默认值
-            timeout_value = provider_timeouts.get("default", None)
-    return timeout_value
-
-
-def get_preference(
-    preference_config: Dict[str, Any],
-    channel_id: str,
-    original_request_model: tuple,
-    default_value: int
-) -> int:
-    """
-    获取偏好配置值（如超时时间、keepalive 间隔）
-    
-    按照 channel_id -> request_model_name -> original_model -> global default 的顺序查找
-    
-    Args:
-        preference_config: 偏好配置字典
-        channel_id: 渠道 ID
-        original_request_model: (original_model, request_model_name) 元组
-        default_value: 默认值
-        
-    Returns:
-        偏好配置值
-    """
-    original_model, request_model_name = original_request_model
-    provider_timeouts = safe_get(preference_config, channel_id, default=preference_config["global"])
-    timeout_value = get_preference_value(provider_timeouts, request_model_name)
-    if timeout_value is None:
-        timeout_value = get_preference_value(provider_timeouts, original_model)
-    if timeout_value is None:
-        timeout_value = get_preference_value(preference_config["global"], original_model)
-    if timeout_value is None:
-        timeout_value = preference_config["global"].get("default", default_value)
-    return timeout_value
-
-
-def _clone_request_data_for_channel_attempt(request_data: Any) -> Any:
-    """为单个 provider 尝试复制请求对象。"""
-    # 修改原因：channel_inbound 在 provider 已选定后执行，若直接修改 request_data，失败重试到下一个 provider 时会继承上一个渠道的修改。
-    # 修改方式：每次 provider 尝试前优先用 Pydantic model_copy(deep=True) 深拷贝，请求对象不支持时回退到 copy.deepcopy，失败时再使用原对象。
-    # 目的：让渠道入站拦截器的修改尽量局限于当前渠道尝试，避免跨渠道重试污染。
-    try:
-        return request_data.model_copy(deep=True)
-    except Exception as clone_err:
-        logger.debug(f"Failed to clone request_data for channel inbound attempt: {clone_err}")
-        return request_data
-
-
-    # 修改原因：测试需要能直接比较 RequestModel，或从最终请求中断言模型名与消息结构。
-    # 修改方式：移除已无调用的 _ callable 探测辅助函数，由调用方直接按真实签名传递关键字。
-    # 目的：消除生产路径中的每次 inspect.signature 反射。
-
-
-def normalize_keepalive_interval(keepalive_interval: Any, timeout_value: Any) -> Optional[int]:
-    """把 keepalive_interval 规范化为可用于 SSE 心跳的正整数秒数。"""
-    # 修改原因：keepalive_interval 来自配置库，可能缺失、为 0/负数、字符串，或大于请求超时。
-    # 修改方式：集中转换和边界检查，只有正整数且小于请求超时时才启用。
-    # 目的：避免无效配置触发热循环/无意义心跳，同时让默认 15 秒心跳稳定生效。
-    try:
-        interval = int(keepalive_interval)
-    except (TypeError, ValueError):
-        return None
-
-    if interval <= 0:
-        return None
-
-    try:
-        timeout = int(timeout_value)
-    except (TypeError, ValueError):
-        timeout = 0
-
-    if timeout > 0 and interval >= timeout:
-        return None
-
-    return interval
-
-
-def normalize_stream_header_timeout(header_timeout: Any, timeout_value: Any) -> Optional[float]:
-    """把流式响应头/首包超时规范化为正数秒数（支持 int/float，<=0 表示禁用）。"""
-    try:
-        ht = float(header_timeout)
-    except (TypeError, ValueError):
-        return None
-    if ht <= 0:
-        return None
-    try:
-        timeout = float(timeout_value)
-    except (TypeError, ValueError):
-        timeout = 0.0
-    if timeout > 0 and ht > timeout:
-        return timeout
-    return int(ht) if ht.is_integer() else ht
 
 
 class ModelRequestHandler:

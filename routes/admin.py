@@ -63,6 +63,11 @@ def _rebuild_runtime_rate_limits(app) -> None:
     app.state.admin_api_key = list_admin_api_keys(api_keys)
 
 
+def _reject_header_control_chars(value: str, label: str) -> None:
+    if "\r" in value or "\n" in value or "\x00" in value:
+        raise ValueError(f"{label} must not contain CR/LF or null characters")
+
+
 def _validate_preferences(preferences, owner: str) -> None:
     """Reject malformed limits before runtime normalization or persistence."""
     from core.quota.parser import parse_key, parse_value
@@ -97,6 +102,7 @@ def _validate_preferences(preferences, owner: str) -> None:
     if "user_agent" in preferences and preferences["user_agent"] is not None:
         if not isinstance(preferences["user_agent"], str):
             raise ValueError(f"{owner}.user_agent must be a string")
+        _reject_header_control_chars(preferences["user_agent"], f"{owner}.user_agent")
     for hdr_key in ("headers", "custom_headers"):
         if hdr_key in preferences and preferences[hdr_key] is not None:
             hdrs = preferences[hdr_key]
@@ -105,8 +111,19 @@ def _validate_preferences(preferences, owner: str) -> None:
             for k, v in hdrs.items():
                 if not isinstance(k, str) or not k.strip():
                     raise ValueError(f"{owner}.{hdr_key} keys must be non-empty strings")
+                _reject_header_control_chars(k, f"{owner}.{hdr_key} key")
+                if ":" in k or any(ch.isspace() for ch in k):
+                    raise ValueError(f"{owner}.{hdr_key} keys must be valid HTTP header names")
                 if v is not None and not isinstance(v, (str, list, int, float, bool)):
                     raise ValueError(f"{owner}.{hdr_key} values must be strings or arrays of strings")
+                if isinstance(v, str):
+                    _reject_header_control_chars(v, f"{owner}.{hdr_key}[{k!r}]")
+                elif isinstance(v, list):
+                    for item in v:
+                        if not isinstance(item, (str, int, float, bool)):
+                            raise ValueError(f"{owner}.{hdr_key}[{k!r}] items must be scalar values")
+                        if isinstance(item, str):
+                            _reject_header_control_chars(item, f"{owner}.{hdr_key}[{k!r}]")
 
 
 def _validate_candidate_shape(config: dict) -> None:

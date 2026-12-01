@@ -93,12 +93,30 @@ def issue_jwt(payload: Dict[str, Any], *, expires_in_seconds: int = 7 * 24 * 360
     return f"{header_b64}.{payload_b64}.{sig_b64}"
 
 
+_MAX_JWT_TOKEN_LENGTH = 4096
+_MAX_JWT_HEADER_B64_LENGTH = 256
+_MAX_JWT_SIG_B64_LENGTH = 128
+
+
 def decode_jwt(token: str) -> Optional[Dict[str, Any]]:
-    if not token or token.count(".") != 2:
+    if (
+        not isinstance(token, str)
+        or not token
+        or len(token) > _MAX_JWT_TOKEN_LENGTH
+        or token.count(".") != 2
+    ):
         return None
 
     try:
         header_b64, payload_b64, sig_b64 = token.split(".", 2)
+        if (
+            not header_b64
+            or not payload_b64
+            or not sig_b64
+            or len(header_b64) > _MAX_JWT_HEADER_B64_LENGTH
+            or len(sig_b64) > _MAX_JWT_SIG_B64_LENGTH
+        ):
+            return None
         header = json.loads(_b64url_decode(header_b64).decode("utf-8"))
         if not isinstance(header, dict) or header.get("alg") != "HS256":
             return None
@@ -128,7 +146,7 @@ def decode_jwt(token: str) -> Optional[Dict[str, Any]]:
 
         if str(payload.get("role", "")).lower() == "admin" and _CACHED_PASSWORD_FINGERPRINT:
             token_fp = payload.get("pwd_fp")
-            if token_fp != _CACHED_PASSWORD_FINGERPRINT:
+            if not isinstance(token_fp, str) or not hmac.compare_digest(token_fp, _CACHED_PASSWORD_FINGERPRINT):
                 return None
 
         return payload
