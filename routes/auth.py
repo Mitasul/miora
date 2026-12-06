@@ -7,6 +7,7 @@
 - API 网关的用户侧依旧支持 API Key。
 """
 
+import asyncio
 from collections import deque
 from time import monotonic
 from typing import Optional
@@ -18,7 +19,7 @@ from core.jwt_utils import issue_jwt, decode_jwt, revoke_admin_jwts, set_admin_p
 from core.initialization import ensure_initialized, get_admin_user
 from core.auth import select_admin_api_key, verify_admin_api_key
 from core.ip_blacklist import extract_client_ip
-from core.security import hash_password, verify_password
+from core.security import hash_password, verify_password, verify_user_credentials
 from routes.deps import rate_limit_dependency, get_app
 from db import AdminUser, DB_TYPE, DISABLE_DATABASE, async_session_scope
 
@@ -107,11 +108,14 @@ async def login(request: Request = None, payload: LoginRequest = Body(...)):
     if admin_user is None:
         raise HTTPException(status_code=404, detail="Admin user not initialized. Please visit /setup.")
 
-    if admin_user.username != payload.username:
-        _record_login_failure(client_ip)
-        raise HTTPException(status_code=403, detail="Invalid username or password")
-
-    if not verify_password(payload.password, admin_user.password_hash):
+    cred_ok = await asyncio.to_thread(
+        verify_user_credentials,
+        admin_user.username,
+        admin_user.password_hash,
+        payload.username,
+        payload.password,
+    )
+    if not cred_ok:
         _record_login_failure(client_ip)
         raise HTTPException(status_code=403, detail="Invalid username or password")
 
@@ -153,14 +157,19 @@ async def change_password(request: Request, payload: ChangePasswordRequest = Bod
     """修改管理员密码，并立即使此前签发的所有 Admin JWT 失效。"""
     if DISABLE_DATABASE:
         raise HTTPException(status_code=500, detail="Database is disabled; cannot change password.")
+    client_ip = _extract_login_client_ip(request)
+    _check_login_lockout(client_ip)
     await verify_admin_api_key(request, None)
     admin_user = await get_admin_user()
     if admin_user is None:
         raise HTTPException(status_code=404, detail="Admin user not initialized.")
-    if not verify_password(payload.current_password, admin_user.password_hash):
+    pwd_ok = await asyncio.to_thread(verify_password, payload.current_password, admin_user.password_hash)
+    if not pwd_ok:
+        _record_login_failure(client_ip)
         raise HTTPException(status_code=403, detail="Invalid current password")
 
-    new_hash = hash_password(payload.new_password)
+    _clear_login_failures(client_ip)
+    new_hash = await asyncio.to_thread(hash_password, payload.new_password)
     from sqlalchemy import update
     async with async_session_scope() as session:
         if (DB_TYPE or "sqlite").lower() == "d1":
