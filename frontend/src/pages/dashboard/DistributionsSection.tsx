@@ -24,20 +24,16 @@ export const DistributionsSection = memo(function DistributionsSection({
   toggleModelFilter: (m: string) => void;
 }) {
   return (
-    <div
-      id="section-distributions"
-      style={{ contentVisibility: 'auto', containIntrinsicSize: '0 300px' }}
-      className="grid grid-cols-1 lg:grid-cols-12 gap-4 min-w-0"
-    >
-      <div className="lg:col-span-5 bg-card border border-border/80 rounded-2xl p-3.5 sm:p-5 shadow-sm min-w-0 overflow-hidden">
-        <div className="flex items-center justify-between gap-2 mb-4">
-          <h3 className="text-sm font-bold text-foreground flex items-center gap-2">
-            <Cpu className="w-4 h-4 text-emerald-500 shrink-0" />
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 min-w-0">
+      <div className="lg:col-span-5 bg-muted/20 border border-border/70 rounded-xl p-3.5 sm:p-4 min-w-0 overflow-hidden">
+        <div className="flex items-center justify-between gap-2 mb-3">
+          <h4 className="text-xs font-bold text-foreground flex items-center gap-1.5">
+            <Cpu className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
             渠道成功率 (%)
-          </h3>
+          </h4>
           <span className="text-[11px] text-muted-foreground">点击柱子可筛选渠道</span>
         </div>
-        <div className="h-56 sm:h-60 min-w-0">
+        <div className="h-56 min-w-0">
           {formattedChannelStats.length === 0 ? (
             <div className="h-full flex items-center justify-center text-xs text-muted-foreground">
               暂无渠道数据
@@ -79,15 +75,15 @@ export const DistributionsSection = memo(function DistributionsSection({
         </div>
       </div>
 
-      <div className="lg:col-span-4 bg-card border border-border/80 rounded-2xl p-3.5 sm:p-5 shadow-sm min-w-0 overflow-hidden">
-        <div className="flex items-center justify-between gap-2 mb-4">
-          <h3 className="text-sm font-bold text-foreground flex items-center gap-2">
-            <Activity className="w-4 h-4 text-blue-500 shrink-0" />
+      <div className="lg:col-span-4 bg-muted/20 border border-border/70 rounded-xl p-3.5 sm:p-4 min-w-0 overflow-hidden">
+        <div className="flex items-center justify-between gap-2 mb-3">
+          <h4 className="text-xs font-bold text-foreground flex items-center gap-1.5">
+            <Activity className="w-3.5 h-3.5 text-blue-500 shrink-0" />
             模型请求量分布
-          </h3>
+          </h4>
           <span className="text-[11px] text-muted-foreground">点击扇区可筛选模型</span>
         </div>
-        <div className="h-60 min-w-0">
+        <div className="h-56 min-w-0">
           {modelPieData.length === 0 ? (
             <div className="h-full flex items-center justify-center text-xs text-muted-foreground">
               暂无模型请求数据
@@ -99,8 +95,8 @@ export const DistributionsSection = memo(function DistributionsSection({
                   data={modelPieData}
                   cx="50%"
                   cy="44%"
-                  innerRadius={40}
-                  outerRadius={68}
+                  innerRadius={38}
+                  outerRadius={64}
                   paddingAngle={3}
                   dataKey="count"
                   nameKey="model"
@@ -129,12 +125,12 @@ export const DistributionsSection = memo(function DistributionsSection({
         </div>
       </div>
 
-      <div className="lg:col-span-3 bg-card border border-border/80 rounded-2xl p-3.5 sm:p-5 shadow-sm min-w-0 overflow-hidden">
-        <h3 className="text-sm font-bold text-foreground mb-4 flex items-center gap-2">
-          <Server className="w-4 h-4 text-purple-500 shrink-0" />
-          接口访问分布 (Endpoint)
-        </h3>
-        <div className="h-60 min-w-0">
+      <div className="lg:col-span-3 bg-muted/20 border border-border/70 rounded-xl p-3.5 sm:p-4 min-w-0 overflow-hidden">
+        <h4 className="text-xs font-bold text-foreground mb-3 flex items-center gap-1.5">
+          <Server className="w-3.5 h-3.5 text-purple-500 shrink-0" />
+          接口访问分布
+        </h4>
+        <div className="h-56 min-w-0">
           {formattedEndpointStats.length === 0 ? (
             <div className="h-full flex items-center justify-center text-xs text-muted-foreground">
               暂无接口数据
@@ -146,8 +142,8 @@ export const DistributionsSection = memo(function DistributionsSection({
                   data={formattedEndpointStats}
                   cx="50%"
                   cy="44%"
-                  innerRadius={36}
-                  outerRadius={66}
+                  innerRadius={34}
+                  outerRadius={62}
                   paddingAngle={2}
                   dataKey="value"
                   nameKey="name"

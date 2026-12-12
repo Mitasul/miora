@@ -229,14 +229,7 @@ export const RANGE_OPTIONS = [
 export type RangeKey = typeof RANGE_OPTIONS[number]['key'];
 export type ChartMode = 'token' | 'cache' | 'models' | 'keys' | 'requests' | 'throughput';
 export type BreakdownTabKey = 'cross' | 'key' | 'key_model' | 'model' | 'provider';
-
-export const NAV_SECTIONS = [
-  { id: 'section-overview', label: '总览与时序' },
-  { id: 'section-key-usage', label: 'Key 用量排行' },
-  { id: 'section-distributions', label: '渠道与模型分布' },
-  { id: 'section-heatmap', label: '工作回溯' },
-  { id: 'section-breakdown', label: '用量明细' },
-] as const;
+export type SecondaryViewKey = 'breakdown' | 'distributions' | 'heatmap';
 
 export const CHART_COLORS = [
   'hsl(var(--primary))',

@@ -322,6 +322,64 @@ def make_key_identity_resolver(cfg: dict[str, Any]) -> Callable[[Any, Any, Any],
     return _resolve_key_identity
 
 
+def build_activity_heatmap_payload(
+    *,
+    heatmap_start_local: datetime,
+    has_any_filter: bool,
+    matches_row: Callable[[Mapping[str, Any]], bool],
+    heatmap_rows: list[Mapping[str, Any]],
+    need_db_heatmap: bool,
+    cached_heatmap_payload: Optional[dict[str, Any]],
+    heatmap_cache: dict[tuple[Any, ...], tuple[float, dict[str, Any]]],
+    hm_cache_key: tuple[Any, ...],
+    now_mono: float,
+) -> Optional[dict[str, Any]]:
+    activity_heatmap_payload: Optional[dict[str, Any]] = cached_heatmap_payload
+    if need_db_heatmap:
+        heatmap_by_day: dict[str, dict[str, int]] = {}
+        for r in heatmap_rows:
+            d_key = str(r.get("day") or "")
+            if not d_key:
+                continue
+            if has_any_filter and not matches_row(r):
+                continue
+            slot = heatmap_by_day.setdefault(d_key, {"requests": 0, "total_tokens": 0})
+            slot["requests"] += _safe_int(r.get("req_count"))
+            slot["total_tokens"] += _safe_int(r.get("total_tokens"))
+
+        heatmap_days = []
+        hm_active_days = 0
+        hm_total_reqs = 0
+        hm_total_tokens = 0
+        hm_peak_reqs = 0
+        hm_peak_date = ""
+        for i in range(365):
+            d_str = (heatmap_start_local + timedelta(days=i)).date().isoformat()
+            info = heatmap_by_day.get(d_str, {"requests": 0, "total_tokens": 0})
+            reqs = info["requests"]
+            toks = info["total_tokens"]
+            if reqs > 0:
+                hm_active_days += 1
+                hm_total_reqs += reqs
+                hm_total_tokens += toks
+                if reqs >= hm_peak_reqs:
+                    hm_peak_reqs = reqs
+                    hm_peak_date = d_str[5:]
+            heatmap_days.append({"date": d_str, "requests": reqs, "total_tokens": toks})
+        activity_heatmap_payload = {
+            "days": heatmap_days,
+            "active_days": hm_active_days,
+            "total_requests": hm_total_reqs,
+            "total_tokens": hm_total_tokens,
+            "peak_day_requests": hm_peak_reqs,
+            "peak_day_date": hm_peak_date or "--",
+        }
+        if len(heatmap_cache) > 64:
+            heatmap_cache.clear()
+        heatmap_cache[hm_cache_key] = (now_mono, activity_heatmap_payload)
+    return activity_heatmap_payload
+
+
 def aggregate_dashboard_overview_payload(
     *,
     rk: str,
@@ -594,49 +652,17 @@ def aggregate_dashboard_overview_payload(
             "status_code": _safe_int(r.get("status_code")) or (200 if ok_bool else 500),
         })
 
-    activity_heatmap_payload: Optional[dict[str, Any]] = cached_heatmap_payload
-    if need_db_heatmap:
-        heatmap_by_day: dict[str, dict[str, int]] = {}
-        for r in heatmap_rows:
-            d_key = str(r.get("day") or "")
-            if not d_key:
-                continue
-            if has_any_filter and not matches_row(r):
-                continue
-            slot = heatmap_by_day.setdefault(d_key, {"requests": 0, "total_tokens": 0})
-            slot["requests"] += _safe_int(r.get("req_count"))
-            slot["total_tokens"] += _safe_int(r.get("total_tokens"))
-
-        heatmap_days = []
-        hm_active_days = 0
-        hm_total_reqs = 0
-        hm_total_tokens = 0
-        hm_peak_reqs = 0
-        hm_peak_date = ""
-        for i in range(365):
-            d_str = (heatmap_start_local + timedelta(days=i)).date().isoformat()
-            info = heatmap_by_day.get(d_str, {"requests": 0, "total_tokens": 0})
-            reqs = info["requests"]
-            toks = info["total_tokens"]
-            if reqs > 0:
-                hm_active_days += 1
-                hm_total_reqs += reqs
-                hm_total_tokens += toks
-                if reqs >= hm_peak_reqs:
-                    hm_peak_reqs = reqs
-                    hm_peak_date = d_str[5:]
-            heatmap_days.append({"date": d_str, "requests": reqs, "total_tokens": toks})
-        activity_heatmap_payload = {
-            "days": heatmap_days,
-            "active_days": hm_active_days,
-            "total_requests": hm_total_reqs,
-            "total_tokens": hm_total_tokens,
-            "peak_day_requests": hm_peak_reqs,
-            "peak_day_date": hm_peak_date or "--",
-        }
-        if len(heatmap_cache) > 64:
-            heatmap_cache.clear()
-        heatmap_cache[hm_cache_key] = (now_mono, activity_heatmap_payload)
+    activity_heatmap_payload = build_activity_heatmap_payload(
+        heatmap_start_local=heatmap_start_local,
+        has_any_filter=has_any_filter,
+        matches_row=matches_row,
+        heatmap_rows=heatmap_rows,
+        need_db_heatmap=need_db_heatmap,
+        cached_heatmap_payload=cached_heatmap_payload,
+        heatmap_cache=heatmap_cache,
+        hm_cache_key=hm_cache_key,
+        now_mono=now_mono,
+    )
 
     s_fin = _finalize_stat_metrics(summary_acc, rate_digits=2)
     summary = {

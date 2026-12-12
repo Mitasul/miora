@@ -1,14 +1,7 @@
-/*
- * Refactoring UI — Workflow B Constraint Brief
- * 1. Content Ranking:
- *    - Primary: Sticky Command Bar (Global Model/Provider filters + Time Range + Section ScrollSpy) & 6 Hero KPI cards + Unified Multi-Mode Timeseries Chart.
- *    - Secondary: Recent Requests live feed, Top Key Usage Ranking, 3 Distribution Charts, 365-day Activity Heatmap, and Unified Usage Breakdown Table.
- *    - Tertiary: Axis ticks, timestamps, legend captions, helper badges.
- */
-
 import { Suspense, lazy, useEffect, useState, useMemo, useRef, useCallback } from 'react';
 import {
   RefreshCw, Server, X, Filter, Calendar, KeyRound, ChevronDown, ChevronUp,
+  BarChart3, PieChart as PieChartIcon, CalendarDays,
 } from 'lucide-react';
 import { useAuthStore } from '../store/authStore';
 import { apiFetch } from '../lib/api';
@@ -16,14 +9,11 @@ import {
   ActivityHeatmapData, AvailableKeyItem, AvailableModelItem, AvailableProviderItem,
   BreakdownRow, BreakdownTabKey, CrossBreakdownRow, KeyBreakdownRow,
   KeyModelBreakdownRow, OverviewSummary, RANGE_OPTIONS, RangeKey,
-  RecentRequestItem, StatData, TimeseriesPoint, TopKeyItem,
+  RecentRequestItem, SecondaryViewKey, StatData, TimeseriesPoint, TopKeyItem,
 } from './dashboard/types';
 import { formatTokens } from './dashboard/utils';
-import {
-  BackToTopButton, KpiOverviewCards, ScrollSpyNavPills,
-} from './dashboard/DashboardWidgets';
+import { KpiOverviewCards } from './dashboard/DashboardWidgets';
 import { TimeseriesAndRecentSection } from './dashboard/TimeseriesAndRecentSection';
-import { KeyUsageRankingSection } from './dashboard/KeyUsageRankingSection';
 import { DistributionsSection } from './dashboard/DistributionsSection';
 import { ActivityHeatmapSection } from './dashboard/ActivityHeatmapSection';
 import { BreakdownSection } from './dashboard/BreakdownSection';
@@ -57,12 +47,14 @@ export default function Dashboard() {
   const [analyticsTargetKey, setAnalyticsTargetKey] = useState<{ key_hash: string; key_label: string } | null>(null);
   const [analyticsMounted, setAnalyticsMounted] = useState(false);
 
-  // 底部明细表初始跳转到指定 Tab 的信号
+  // 下半屏统一多维面板：每次仅挂载 1 个子视图（消除多图表 + 热力图 + 多表格同屏堆叠与重复）
+  const [secondaryView, setSecondaryView] = useState<SecondaryViewKey>('breakdown');
   const [breakdownInitialTab, setBreakdownInitialTab] = useState<BreakdownTabKey>('cross');
   const [breakdownJumpSeq, setBreakdownJumpSeq] = useState(0);
 
   // 后端数据状态
   const [loading, setLoading] = useState(true);
+  const [heatmapLoading, setHeatmapLoading] = useState(false);
   const [summary, setSummary] = useState<OverviewSummary | null>(null);
   const [timeseries, setTimeseries] = useState<TimeseriesPoint[]>([]);
   const [modelTimeseries, setModelTimeseries] = useState<Record<string, any>[]>([]);
@@ -73,7 +65,6 @@ export default function Dashboard() {
   const [availableProviders, setAvailableProviders] = useState<AvailableProviderItem[]>([]);
   const [availableKeys, setAvailableKeys] = useState<AvailableKeyItem[]>([]);
   const [recentRequests, setRecentRequests] = useState<RecentRequestItem[]>([]);
-  const [recentTotal, setRecentTotal] = useState(0);
   const [heatmap, setHeatmap] = useState<ActivityHeatmapData | null>(null);
   const [modelBreakdown, setModelBreakdown] = useState<BreakdownRow[]>([]);
   const [providerBreakdown, setProviderBreakdown] = useState<BreakdownRow[]>([]);
@@ -82,7 +73,6 @@ export default function Dashboard() {
   const [keyModelBreakdown, setKeyModelBreakdown] = useState<KeyModelBreakdownRow[]>([]);
   const [stats, setStats] = useState<StatData | null>(null);
 
-  // 记录上一次热力图的过滤签名，未变时切换顶部时间范围无需重复扫描 365 天热力图
   const lastHeatmapFilterSigRef = useRef<string | null>(null);
 
   const openAnalyticsKey = useCallback((target: { key_hash: string; key_label: string }) => {
@@ -102,20 +92,52 @@ export default function Dashboard() {
     });
   }, []);
 
+  const fetchHeatmapOnDemand = useCallback(async (forceRefresh = false) => {
+    if (!token) return;
+    const tzOffset = new Date().getTimezoneOffset();
+    const filterSig = `${[...selectedModels].sort().join(',')}|${[...selectedProviders].sort().join(',')}|${[...selectedKeys].sort().join(',')}|${tzOffset}`;
+    if (!forceRefresh && lastHeatmapFilterSigRef.current === filterSig && heatmap !== null) {
+      return;
+    }
+
+    setHeatmapLoading(true);
+    const hmParams = new URLSearchParams();
+    hmParams.set('range_key', rangeKey);
+    hmParams.set('tz_offset_minutes', String(tzOffset));
+    hmParams.set('include_heatmap', 'true');
+    hmParams.set('heatmap_only', 'true');
+    if (forceRefresh) hmParams.set('force_refresh', 'true');
+    if (selectedModels.length > 0) hmParams.set('model', selectedModels.join(','));
+    if (selectedProviders.length > 0) hmParams.set('provider', selectedProviders.join(','));
+    if (selectedKeys.length > 0) hmParams.set('key_hash', selectedKeys.join(','));
+
+    try {
+      const hmRes = await apiFetch(`/v1/stats/dashboard_overview?${hmParams.toString()}`);
+      if (hmRes.ok) {
+        const hmData = await hmRes.json();
+        if (hmData.activity_heatmap) {
+          setHeatmap(hmData.activity_heatmap);
+          lastHeatmapFilterSigRef.current = filterSig;
+        }
+      }
+    } catch {
+      // ignore background heatmap error
+    } finally {
+      setHeatmapLoading(false);
+    }
+  }, [token, rangeKey, selectedModels, selectedProviders, selectedKeys, heatmap]);
+
   const fetchDashboard = useCallback(async (forceRefresh = false) => {
     if (!token) return;
     setLoading(true);
     const hours = RANGE_OPTIONS.find(r => r.key === rangeKey)?.hours || 72;
     const tzOffset = new Date().getTimezoneOffset();
 
-    const filterSig = `${[...selectedModels].sort().join(',')}|${[...selectedProviders].sort().join(',')}|${[...selectedKeys].sort().join(',')}|${tzOffset}`;
-    const needHeatmap = forceRefresh || lastHeatmapFilterSigRef.current !== filterSig;
-
     const params = new URLSearchParams();
     params.set('range_key', rangeKey);
     params.set('tz_offset_minutes', String(tzOffset));
-    params.set('recent_limit', '35');
-    // 首屏/主查询跳过 365 天热力图，使 KPI 与时序图毫秒级返回；热力图延后异步加载
+    params.set('recent_limit', '20');
+    // 首屏完全不拉取 365 天热力图，仅在用户切到「年度热力图」Tab 时按需拉取
     params.set('include_heatmap', 'false');
     if (forceRefresh) params.set('force_refresh', 'true');
     if (customStart) params.set('start_datetime', new Date(customStart).toISOString());
@@ -140,7 +162,6 @@ export default function Dashboard() {
           setAvailableProviders(data.available_providers || []);
           setAvailableKeys(data.available_keys || []);
           setRecentRequests(data.recent_requests || []);
-          setRecentTotal(data.recent_total || 0);
           setModelBreakdown(data.model_breakdown || []);
           setProviderBreakdown(data.provider_breakdown || []);
           setKeyBreakdown(data.key_breakdown || []);
@@ -155,31 +176,10 @@ export default function Dashboard() {
             })),
             endpoint_request_counts: data.endpoint_request_counts || [],
           });
-
-          if (needHeatmap) {
-            const hmParams = new URLSearchParams(params);
-            hmParams.set('include_heatmap', 'true');
-            hmParams.set('recent_limit', '10');
-            window.setTimeout(async () => {
-              try {
-                const hmRes = await apiFetch(`/v1/stats/dashboard_overview?${hmParams.toString()}`);
-                if (hmRes.ok) {
-                  const hmData = await hmRes.json();
-                  if (hmData.activity_heatmap) {
-                    setHeatmap(hmData.activity_heatmap);
-                    lastHeatmapFilterSigRef.current = filterSig;
-                  }
-                }
-              } catch {
-                // ignore background heatmap error
-              }
-            }, 80);
-          }
           return;
         }
       }
 
-      // 仅当 DISABLE_DATABASE=true 导致 dashboard_overview 返回 empty 时，才降级请求 /v1/stats 内存统计
       const statsRes = await apiFetch(`/v1/stats?hours=${hours}`);
       if (statsRes.ok) {
         const sData = await statsRes.json();
@@ -196,29 +196,19 @@ export default function Dashboard() {
     fetchDashboard(false);
   }, [fetchDashboard]);
 
-  const scrollToSection = useCallback((id: string) => {
-    const scrollEl = document.getElementById('app-main-scroll');
-    const target = document.getElementById(id);
-    if (scrollEl && target) {
-      const top =
-        target.getBoundingClientRect().top -
-        scrollEl.getBoundingClientRect().top +
-        scrollEl.scrollTop -
-        120;
-      scrollEl.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
-    } else if (target) {
-      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  // 仅当「年度热力图」Tab 处于激活状态时才按需拉取热力图数据
+  useEffect(() => {
+    if (secondaryView === 'heatmap') {
+      fetchHeatmapOnDemand(false);
     }
-  }, []);
+  }, [secondaryView, fetchHeatmapOnDemand]);
 
-  const scrollToTop = useCallback(() => {
-    const scrollEl = document.getElementById('app-main-scroll');
-    if (scrollEl) {
-      scrollEl.scrollTo({ top: 0, behavior: 'smooth' });
-    } else {
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+  const handleManualRefresh = useCallback(() => {
+    fetchDashboard(true);
+    if (secondaryView === 'heatmap') {
+      fetchHeatmapOnDemand(true);
     }
-  }, []);
+  }, [fetchDashboard, fetchHeatmapOnDemand, secondaryView]);
 
   const toggleModelFilter = useCallback((modelName: string) => {
     setSelectedModels(prev =>
@@ -244,10 +234,14 @@ export default function Dashboard() {
   }, []);
 
   const jumpToKeyBreakdown = useCallback(() => {
+    setSecondaryView('breakdown');
     setBreakdownInitialTab('key');
     setBreakdownJumpSeq(s => s + 1);
-    scrollToSection('section-breakdown');
-  }, [scrollToSection]);
+    const el = document.getElementById('section-analysis-hub');
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }, []);
 
   const clearAllFilters = useCallback(() => {
     setSelectedModels([]);
@@ -306,33 +300,33 @@ export default function Dashboard() {
     return (stats?.model_request_counts || []).slice(0, 6);
   }, [modelBreakdown, stats]);
 
-  const formattedEndpointStats = useMemo(
-    () =>
-      (stats?.endpoint_request_counts || []).slice(0, 5).map(item => ({
-        name: item.endpoint.replace('POST ', '').replace('GET ', ''),
-        value: item.count,
-      })),
-    [stats]
-  );
+  const formattedEndpointStats = useMemo(() => {
+    const merged = new Map<string, number>();
+    for (const item of stats?.endpoint_request_counts || []) {
+      const cleanName = item.endpoint.replace(/^(POST|GET|PUT|DELETE|WS)\s+/i, '').trim() || item.endpoint;
+      merged.set(cleanName, (merged.get(cleanName) || 0) + item.count);
+    }
+    return Array.from(merged.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 5)
+      .map(([name, value]) => ({ name, value }));
+  }, [stats]);
 
-  const { tokenSeries, reqSeries, speedSeries, cacheRateSeries, costSeries } = useMemo(() => {
+  const { tokenSeries, reqSeries, speedSeries, costSeries } = useMemo(() => {
     const tok: number[] = [];
     const req: number[] = [];
     const spd: number[] = [];
-    const cache: number[] = [];
     const cost: number[] = [];
     for (const p of timeseries) {
       tok.push(p.total_tokens);
       req.push(p.requests);
       spd.push(p.speed_tok_s);
-      cache.push(p.cache_hit_rate);
       cost.push(p.cost_cny);
     }
     return {
       tokenSeries: tok,
       reqSeries: req,
       speedSeries: spd,
-      cacheRateSeries: cache,
       costSeries: cost,
     };
   }, [timeseries]);
@@ -379,89 +373,83 @@ export default function Dashboard() {
   }
 
   return (
-    <div className="space-y-4 sm:space-y-5 animate-in fade-in duration-300 font-sans pb-14 min-w-0 w-full max-w-full overflow-x-clip">
-      {/* 1. 常驻吸顶全局指挥栏（Sticky Command Bar） */}
-      <div className="sticky -top-2.5 sm:-top-4 md:-top-8 z-30 pt-1.5 pb-1.5 bg-background border-b border-border/70 shadow-sm min-w-0">
-        <div className="bg-card border border-border/80 rounded-2xl px-2.5 sm:px-3.5 py-2 sm:py-2.5 shadow-sm space-y-2 min-w-0">
-          <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center sm:justify-between gap-2 min-w-0">
-            <ScrollSpyNavPills onJump={scrollToSection} />
+    <div className="space-y-4 font-sans pb-10 min-w-0 w-full max-w-full overflow-x-clip">
+      {/* 1. 精简顶部筛选与时间控制栏（无滚动监听开销） */}
+      <div className="sticky -top-2.5 sm:-top-4 md:-top-8 z-30 pt-1 pb-1 bg-background/95 min-w-0">
+        <div className="bg-card border border-border/80 rounded-2xl px-2.5 sm:px-3.5 py-2 shadow-sm space-y-2 min-w-0">
+          <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+            <div className="inline-flex items-center bg-muted/40 border border-border/80 rounded-xl p-0.5 gap-0.5 overflow-x-auto no-scrollbar min-w-0 flex-1 sm:flex-initial">
+              {RANGE_OPTIONS.map(opt => {
+                const active = rangeKey === opt.key && !customStart && !customEnd;
+                return (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    onClick={() => {
+                      setCustomStart('');
+                      setCustomEnd('');
+                      setRangeKey(opt.key);
+                    }}
+                    className={`px-2 sm:px-2.5 py-1 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 ${
+                      active
+                        ? 'bg-primary text-primary-foreground shadow-sm'
+                        : 'text-muted-foreground hover:text-foreground hover:bg-muted/60'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                onClick={() => setShowCustomTime(v => !v)}
+                className={`px-2 sm:px-2.5 py-1 text-xs font-medium rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 ${
+                  customStart || customEnd || showCustomTime
+                    ? 'bg-primary/15 text-primary border border-primary/30'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+                title="自定义起止时间"
+              >
+                <Calendar className="w-3 h-3" />
+                自定义
+              </button>
+            </div>
 
-            <div className="flex items-center justify-between sm:justify-end gap-1.5 min-w-0">
-              <div className="inline-flex items-center bg-muted/40 border border-border/80 rounded-xl p-0.5 gap-0.5 overflow-x-auto no-scrollbar min-w-0 flex-1 sm:flex-initial">
-                {RANGE_OPTIONS.map(opt => {
-                  const active = rangeKey === opt.key && !customStart && !customEnd;
-                  return (
-                    <button
-                      key={opt.key}
-                      type="button"
-                      onClick={() => {
-                        setCustomStart('');
-                        setCustomEnd('');
-                        setRangeKey(opt.key);
-                      }}
-                      className={`px-2 sm:px-2.5 py-1 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 ${
-                        active
-                          ? 'bg-primary text-primary-foreground shadow-sm'
-                          : 'text-muted-foreground hover:text-foreground hover:bg-muted/60'
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  );
-                })}
-                <button
-                  type="button"
-                  onClick={() => setShowCustomTime(v => !v)}
-                  className={`px-2 sm:px-2.5 py-1 text-xs font-medium rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 ${
-                    customStart || customEnd || showCustomTime
-                      ? 'bg-primary/15 text-primary border border-primary/30'
-                      : 'text-muted-foreground hover:text-foreground'
-                  }`}
-                  title="自定义起止时间"
-                >
-                  <Calendar className="w-3 h-3" />
-                  自定义
-                </button>
-              </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={toggleFiltersCollapsed}
+                title={filtersCollapsed ? '展开模型/Key/渠道筛选面板' : '收起筛选面板'}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-xl border whitespace-nowrap ${
+                  hasActiveFilter
+                    ? 'bg-primary/15 text-primary border-primary/40 font-semibold'
+                    : !filtersCollapsed
+                    ? 'bg-muted/70 text-foreground border-border/80'
+                    : 'text-muted-foreground hover:text-foreground bg-muted/40 border-border/80'
+                }`}
+              >
+                <Filter className="w-3.5 h-3.5" />
+                <span>{filtersCollapsed ? '筛选' : '收起筛选'}</span>
+                {activeFilterCount > 0 && (
+                  <span className="px-1.5 py-0.2 rounded-full bg-primary text-primary-foreground text-[10px] font-bold tabular-nums leading-tight">
+                    {activeFilterCount}
+                  </span>
+                )}
+                {filtersCollapsed ? (
+                  <ChevronDown className="w-3.5 h-3.5 opacity-80" />
+                ) : (
+                  <ChevronUp className="w-3.5 h-3.5 opacity-80" />
+                )}
+              </button>
 
-              <div className="flex items-center gap-1 shrink-0">
-                <button
-                  type="button"
-                  onClick={toggleFiltersCollapsed}
-                  title={filtersCollapsed ? '展开模型/Key/渠道筛选面板' : '收起筛选面板'}
-                  className={`inline-flex items-center gap-1 px-2 sm:px-2.5 py-1 text-xs font-medium rounded-xl border whitespace-nowrap ${
-                    hasActiveFilter
-                      ? 'bg-primary/15 text-primary border-primary/40 font-semibold'
-                      : !filtersCollapsed
-                      ? 'bg-muted/70 text-foreground border-border/80'
-                      : 'text-muted-foreground hover:text-foreground bg-muted/40 border-border/80'
-                  }`}
-                >
-                  <Filter className="w-3.5 h-3.5" />
-                  <span>{filtersCollapsed ? '展开筛选' : '收起筛选'}</span>
-                  {activeFilterCount > 0 && (
-                    <span className="px-1.5 py-0.2 rounded-full bg-primary text-primary-foreground text-[10px] font-bold tabular-nums leading-tight">
-                      {activeFilterCount}
-                    </span>
-                  )}
-                  {filtersCollapsed ? (
-                    <ChevronDown className="w-3.5 h-3.5 opacity-80" />
-                  ) : (
-                    <ChevronUp className="w-3.5 h-3.5 opacity-80" />
-                  )}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => fetchDashboard(true)}
-                  title="刷新实时数据"
-                  className="p-1.5 text-muted-foreground hover:text-foreground bg-muted/40 hover:bg-muted/80 border border-border/80 rounded-xl transition-colors"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin text-primary' : ''}`} />
-                </button>
-
-                <BackToTopButton onClick={scrollToTop} />
-              </div>
+              <button
+                type="button"
+                onClick={handleManualRefresh}
+                title="刷新实时数据"
+                className="p-1.5 text-muted-foreground hover:text-foreground bg-muted/40 hover:bg-muted/80 border border-border/80 rounded-xl transition-colors"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin text-primary' : ''}`} />
+              </button>
             </div>
           </div>
 
@@ -507,24 +495,14 @@ export default function Dashboard() {
                   </button>
                 ))}
               </div>
-              <div className="flex items-center gap-1 shrink-0">
-                <button
-                  type="button"
-                  onClick={clearAllFilters}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-rose-400 hover:bg-rose-500/10 border border-rose-500/30 rounded-lg transition-colors whitespace-nowrap"
-                >
-                  <X className="w-3 h-3" />
-                  清除
-                </button>
-                <button
-                  type="button"
-                  onClick={toggleFiltersCollapsed}
-                  className="inline-flex items-center gap-0.5 px-2 py-0.5 text-[11px] text-muted-foreground hover:text-foreground rounded-lg border border-border/70 bg-muted/30 whitespace-nowrap"
-                >
-                  展开
-                  <ChevronDown className="w-3 h-3" />
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={clearAllFilters}
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-rose-400 hover:bg-rose-500/10 border border-rose-500/30 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              >
+                <X className="w-3 h-3" />
+                清除全部
+              </button>
             </div>
           )}
 
@@ -539,13 +517,13 @@ export default function Dashboard() {
                   <button
                     type="button"
                     onClick={() => setSelectedModels([])}
-                    className={`px-2.5 py-0.5 text-[11px] font-medium rounded-lg border transition-all whitespace-nowrap shrink-0 ${
+                    className={`px-2.5 py-0.5 text-[11px] font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
                       selectedModels.length === 0
                         ? 'bg-foreground text-background border-foreground font-semibold'
                         : 'bg-muted/40 text-muted-foreground border-border/70 hover:text-foreground'
                     }`}
                   >
-                    全部模型 ({availableModels.length})
+                    全部 ({availableModels.length})
                   </button>
 
                   {(showAllModels ? availableModels : availableModels.slice(0, 8)).map(item => {
@@ -555,25 +533,14 @@ export default function Dashboard() {
                         key={item.model}
                         type="button"
                         onClick={() => toggleModelFilter(item.model)}
-                        title={`点击只看 ${item.model}（请求 ${item.requests} 次 · 缓存命中率 ${item.cache_hit_rate}% · 速度 ${item.speed_tok_s} tok/s）`}
-                        className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 text-[11px] rounded-lg border transition-all tabular-nums whitespace-nowrap shrink-0 ${
+                        title={`请求 ${item.requests} 次 · 缓存命中率 ${item.cache_hit_rate}% · 速度 ${item.speed_tok_s} tok/s`}
+                        className={`inline-flex items-center gap-1 px-2.5 py-0.5 text-[11px] rounded-lg border transition-colors tabular-nums whitespace-nowrap shrink-0 ${
                           isSelected
                             ? 'bg-primary text-primary-foreground border-primary font-semibold shadow-sm'
                             : 'bg-muted/30 text-foreground/85 border-border/70 hover:bg-muted/70'
                         }`}
                       >
-                        <span className="truncate max-w-[135px] sm:max-w-[150px]">{item.model}</span>
-                        <span
-                          className={`text-[10px] px-1 rounded shrink-0 ${
-                            isSelected
-                              ? 'bg-primary-foreground/20 text-primary-foreground'
-                              : item.cache_hit_rate >= 50
-                              ? 'bg-cyan-500/15 text-cyan-400'
-                              : 'bg-muted text-muted-foreground'
-                          }`}
-                        >
-                          {item.cache_hit_rate.toFixed(0)}%♻
-                        </span>
+                        <span className="truncate max-w-[140px]">{item.model}</span>
                       </button>
                     );
                   })}
@@ -609,8 +576,8 @@ export default function Dashboard() {
                   >
                     <KeyRound className="w-3 h-3" />
                     {selectedKeys.length > 0
-                      ? `已选 ${selectedKeys.length} 条 Key`
-                      : `按 Key 筛选 (${availableKeys.length})`}
+                      ? `Key (${selectedKeys.length})`
+                      : `按 Key (${availableKeys.length})`}
                     {showKeyDrawer ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
                   </button>
 
@@ -625,8 +592,8 @@ export default function Dashboard() {
                   >
                     <Server className="w-3 h-3" />
                     {selectedProviders.length > 0
-                      ? `已选 ${selectedProviders.length} 个渠道`
-                      : `按渠道筛选 (${availableProviders.length})`}
+                      ? `渠道 (${selectedProviders.length})`
+                      : `按渠道 (${availableProviders.length})`}
                     {showProviderDrawer ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
                   </button>
 
@@ -637,19 +604,9 @@ export default function Dashboard() {
                       className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-rose-400 hover:bg-rose-500/10 border border-rose-500/30 rounded-lg transition-colors whitespace-nowrap shrink-0"
                     >
                       <X className="w-3 h-3" />
-                      清除筛选
+                      清除
                     </button>
                   )}
-
-                  <button
-                    type="button"
-                    onClick={toggleFiltersCollapsed}
-                    title="折叠筛选栏"
-                    className="inline-flex items-center gap-0.5 px-2 py-0.5 text-[11px] text-muted-foreground hover:text-foreground bg-muted/30 border border-border/70 rounded-lg transition-colors whitespace-nowrap shrink-0"
-                  >
-                    收起
-                    <ChevronUp className="w-3 h-3" />
-                  </button>
                 </div>
               </div>
 
@@ -665,16 +622,17 @@ export default function Dashboard() {
                         : 'bg-muted/40 text-muted-foreground border-border/70'
                     }`}
                   >
-                    全部 Key ({availableKeys.length})
+                    全部 ({availableKeys.length})
                   </button>
                   {availableKeys.map(k => {
                     const active = selectedKeys.includes(k.key_hash);
+                    const prefixNote = k.api_key_name && k.key_label !== k.api_key_prefix ? ` (${k.api_key_prefix})` : '';
                     return (
                       <button
                         key={k.key_hash}
                         type="button"
                         onClick={() => toggleKeyFilter(k.key_hash)}
-                        title={`${k.key_label} (${k.api_key_prefix})${k.api_key_group ? ` · 分组 ${k.api_key_group}` : ''} · 请求 ${k.requests} 次 · Token ${formatTokens(k.total_tokens)} · ¥${k.cost_cny.toFixed(2)}`}
+                        title={`${k.key_label}${prefixNote}${k.api_key_group ? ` · 分组 ${k.api_key_group}` : ''} · 请求 ${k.requests} 次 · Token ${formatTokens(k.total_tokens)} · ¥${k.cost_cny.toFixed(2)}`}
                         className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 text-[11px] rounded-md border transition-colors tabular-nums ${
                           active
                             ? 'bg-amber-500 text-slate-950 border-amber-500 font-semibold shadow-sm'
@@ -682,16 +640,7 @@ export default function Dashboard() {
                         }`}
                       >
                         <KeyRound className="w-2.5 h-2.5 opacity-80 shrink-0" />
-                        <span className="truncate max-w-[120px] sm:max-w-[140px]">{k.key_label}</span>
-                        {k.api_key_group && (
-                          <span
-                            className={`text-[9px] px-1 rounded shrink-0 ${
-                              active ? 'bg-slate-950/20 text-slate-950' : 'bg-muted text-muted-foreground'
-                            }`}
-                          >
-                            {k.api_key_group}
-                          </span>
-                        )}
+                        <span className="truncate max-w-[130px]">{k.key_label}</span>
                         <span className="opacity-75 text-[10px] shrink-0">({formatTokens(k.total_tokens)})</span>
                       </button>
                     );
@@ -711,7 +660,7 @@ export default function Dashboard() {
                         : 'bg-muted/40 text-muted-foreground border-border/70'
                     }`}
                   >
-                    全部渠道
+                    全部
                   </button>
                   {availableProviders.map(p => {
                     const active = selectedProviders.includes(p.provider);
@@ -769,82 +718,128 @@ export default function Dashboard() {
         </div>
       </div>
 
-      {/* 2. 核心 6 指标卡片矩阵 + 主时序图 & 实时活动流 */}
-      <div id="section-overview" className="space-y-4 min-w-0">
-        <KpiOverviewCards
-          summary={summary}
-          selectedModels={selectedModels}
-          keyCount={keyBreakdown.length}
-          providerCount={providerBreakdown.length}
-          modelBreakdown={modelBreakdown}
-          tokenSegments={tokenSegments}
-          tokenSeries={tokenSeries}
-          reqSeries={reqSeries}
-          speedSeries={speedSeries}
-          cacheRateSeries={cacheRateSeries}
-          costSeries={costSeries}
-          scrollToSection={scrollToSection}
-          toggleModelFilter={toggleModelFilter}
-        />
+      {/* 2. 核心 4 指标卡片矩阵（无重复指标） + 主时序图 & 最近请求 */}
+      <KpiOverviewCards
+        summary={summary}
+        selectedModels={selectedModels}
+        keyCount={keyBreakdown.length}
+        providerCount={providerBreakdown.length}
+        tokenSegments={tokenSegments}
+        tokenSeries={tokenSeries}
+        reqSeries={reqSeries}
+        speedSeries={speedSeries}
+        costSeries={costSeries}
+        onJumpToKeyTab={jumpToKeyBreakdown}
+      />
 
-        <TimeseriesAndRecentSection
-          summary={summary}
-          timeseries={timeseries}
-          modelTimeseries={modelTimeseries}
-          keyTimeseries={keyTimeseries}
-          topModels={topModels}
-          topKeys={topKeys}
-          recentRequests={recentRequests}
-          recentTotal={recentTotal}
-          selectedKeys={selectedKeys}
-          tooltipStyle={tooltipStyle}
-          toggleModelFilter={toggleModelFilter}
-          toggleProviderFilter={toggleProviderFilter}
-          toggleKeyFilter={toggleKeyFilter}
-        />
+      <TimeseriesAndRecentSection
+        summary={summary}
+        timeseries={timeseries}
+        modelTimeseries={modelTimeseries}
+        keyTimeseries={keyTimeseries}
+        topModels={topModels}
+        topKeys={topKeys}
+        recentRequests={recentRequests}
+        selectedKeys={selectedKeys}
+        tooltipStyle={tooltipStyle}
+        toggleModelFilter={toggleModelFilter}
+        toggleProviderFilter={toggleProviderFilter}
+        toggleKeyFilter={toggleKeyFilter}
+      />
+
+      {/* 3. 下半屏统一多维分析面板（Tab 切换按需挂载，告别多图表与表格纵向重复堆叠） */}
+      <div
+        id="section-analysis-hub"
+        className="bg-card border border-border/80 rounded-2xl p-3.5 sm:p-5 shadow-sm space-y-4 min-w-0 overflow-hidden"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-border/60">
+          <div className="inline-flex items-center bg-muted/50 border border-border/80 rounded-xl p-0.5 gap-0.5">
+            <button
+              type="button"
+              onClick={() => setSecondaryView('breakdown')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors ${
+                secondaryView === 'breakdown'
+                  ? 'bg-primary text-primary-foreground shadow-sm font-semibold'
+                  : 'text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              <BarChart3 className="w-3.5 h-3.5" />
+              用量明细与 Key 排行
+            </button>
+            <button
+              type="button"
+              onClick={() => setSecondaryView('distributions')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors ${
+                secondaryView === 'distributions'
+                  ? 'bg-primary text-primary-foreground shadow-sm font-semibold'
+                  : 'text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              <PieChartIcon className="w-3.5 h-3.5" />
+              分布图表
+            </button>
+            <button
+              type="button"
+              onClick={() => setSecondaryView('heatmap')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors ${
+                secondaryView === 'heatmap'
+                  ? 'bg-primary text-primary-foreground shadow-sm font-semibold'
+                  : 'text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              <CalendarDays className="w-3.5 h-3.5" />
+              年度热力图
+            </button>
+          </div>
+
+          <span className="text-[11px] text-muted-foreground">
+            {secondaryView === 'breakdown'
+              ? '点击表格任意渠道、模型或 Key 可联动全页筛选；点击「分析」可下钻查看 IP 与配额'
+              : secondaryView === 'distributions'
+              ? '渠道成功率、模型请求量与接口访问分布概览'
+              : '近 365 天活跃度回溯（按需加载，不占用首屏性能）'}
+          </span>
+        </div>
+
+        {secondaryView === 'breakdown' && (
+          <BreakdownSection
+            crossBreakdown={crossBreakdown}
+            keyBreakdown={keyBreakdown}
+            keyModelBreakdown={keyModelBreakdown}
+            modelBreakdown={modelBreakdown}
+            providerBreakdown={providerBreakdown}
+            channelAttemptMap={channelAttemptMap}
+            selectedKeys={selectedKeys}
+            toggleProviderFilter={toggleProviderFilter}
+            toggleModelFilter={toggleModelFilter}
+            toggleKeyFilter={toggleKeyFilter}
+            onSelectAnalyticsKey={openAnalyticsKey}
+            jumpTab={breakdownInitialTab}
+            jumpSeq={breakdownJumpSeq}
+          />
+        )}
+
+        {secondaryView === 'distributions' && (
+          <DistributionsSection
+            formattedChannelStats={formattedChannelStats}
+            modelPieData={modelPieData}
+            formattedEndpointStats={formattedEndpointStats}
+            tooltipStyle={tooltipStyle}
+            toggleProviderFilter={toggleProviderFilter}
+            toggleModelFilter={toggleModelFilter}
+          />
+        )}
+
+        {secondaryView === 'heatmap' && (
+          <ActivityHeatmapSection
+            heatmap={heatmap}
+            loading={heatmapLoading}
+            hasActiveFilter={hasActiveFilter}
+          />
+        )}
       </div>
 
-      {/* 2.5 API Key 用量排行 */}
-      <KeyUsageRankingSection
-        keyBreakdown={keyBreakdown}
-        selectedKeys={selectedKeys}
-        onClearSelectedKeys={clearSelectedKeys}
-        onJumpToKeyBreakdown={jumpToKeyBreakdown}
-        toggleKeyFilter={toggleKeyFilter}
-        onSelectAnalyticsKey={openAnalyticsKey}
-      />
-
-      {/* 3. 渠道与模型分布三联图 */}
-      <DistributionsSection
-        formattedChannelStats={formattedChannelStats}
-        modelPieData={modelPieData}
-        formattedEndpointStats={formattedEndpointStats}
-        tooltipStyle={tooltipStyle}
-        toggleProviderFilter={toggleProviderFilter}
-        toggleModelFilter={toggleModelFilter}
-      />
-
-      {/* 4. 工作回溯 · 近一年每日活动热力图 */}
-      <ActivityHeatmapSection heatmap={heatmap} hasActiveFilter={hasActiveFilter} />
-
-      {/* 5. 统一用量明细表 */}
-      <BreakdownSection
-        crossBreakdown={crossBreakdown}
-        keyBreakdown={keyBreakdown}
-        keyModelBreakdown={keyModelBreakdown}
-        modelBreakdown={modelBreakdown}
-        providerBreakdown={providerBreakdown}
-        channelAttemptMap={channelAttemptMap}
-        selectedKeys={selectedKeys}
-        toggleProviderFilter={toggleProviderFilter}
-        toggleModelFilter={toggleModelFilter}
-        toggleKeyFilter={toggleKeyFilter}
-        onSelectAnalyticsKey={openAnalyticsKey}
-        jumpTab={breakdownInitialTab}
-        jumpSeq={breakdownJumpSeq}
-      />
-
-      {/* Key 深度分析侧滑抽屉（按需懒加载，首次点击分析前零下载零挂载） */}
+      {/* Key 深度分析侧滑抽屉（按需懒加载） */}
       {analyticsMounted && (
         <Suspense fallback={null}>
           <LazyKeyAnalyticsSheet
