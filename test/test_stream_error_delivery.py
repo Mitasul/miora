@@ -478,3 +478,68 @@ async def test_byok_error_records_failure_without_touching_pool(state, monkeypat
     assert state.records[0]["status_code"] == 502
     assert not state.pool.auto_disabled_info
     assert state.pool._sticky_sessions["test-client"][0] == 0
+
+
+async def _passthrough_wire(state, parts, *, pause=0.0, fail=False):
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for part in parts:
+                yield part
+                await asyncio.sleep(pause)
+            if fail:
+                raise httpx.RemoteProtocolError("peer closed connection")
+
+    async def upstream(request):
+        return httpx.Response(200, stream=Body(), headers={"content-type": "text/event-stream"})
+
+    state.info["dialect_id"] = "gemini"
+    token = request_info.set(state.info)
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+            source = _fetch_passthrough_stream(client, "https://test.invalid/stream?alt=sse", {}, {}, 5, engine="gemini")
+            wrapped, _ = await _passthrough_error_wrapper(
+                source, "delivery-test", keepalive_interval=0.01, current_info=state.info, engine="gemini")
+            response = LoggingStreamingResponse(wrapped, media_type="text/event-stream",
+                                                current_info=state.info, dialect_id="gemini")
+            _, wire = await send_response(response, asyncio.Event())
+            return wire
+    finally:
+        request_info.reset(token)
+
+
+def _gemini_event(text, newline="\n"):
+    body = {"candidates": [{"content": {"role": "model", "parts": [{"text": text}]}}]}
+    return f"data: {json.dumps(body, ensure_ascii=False)}{newline}{newline}".encode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+async def test_keepalive_never_splits_a_fragmented_sse_event(state, newline):
+    text = "第二条" * 50
+    first, second = _gemini_event("first", newline), _gemini_event(text, newline)
+    wire = await _passthrough_wire(state, [first, second[:40], second[40:-1], second[-1:]], pause=0.05)
+    assert b": keepalive" in wire
+    texts = [event["candidates"][0]["content"]["parts"][0]["text"] for event in events(wire)]
+    assert texts == ["first", text]
+
+
+@pytest.mark.asyncio
+async def test_stream_error_after_partial_event_is_parseable(state):
+    wire = await _passthrough_wire(state, [_gemini_event("first"), _gemini_event("second")[:40]], fail=True)
+    last = [line for line in wire.decode().splitlines() if line.startswith("data:")][-1]
+    assert json.loads(last[5:])["error"]
+
+
+@pytest.mark.asyncio
+async def test_sse_buffer_is_released_when_upstream_never_ends_event(monkeypatch):
+    import core.passthrough as passthrough
+
+    monkeypatch.setattr(passthrough, "_MAX_SSE_EVENT_BUFFER_CHARS", 8)
+
+    async def chunks():
+        for text in ("data: aaaa", "bbbb", "cccc\n", "\ndata: d"):
+            yield text
+
+    out = [item async for item in passthrough._iter_complete_sse_events(chunks())]
+    assert out[0] == "data: aaaa"
+    assert "".join(out) == "data: aaaabbbbcccc\n\ndata: d"

@@ -60,6 +60,11 @@ MAX_REQUEST_BODY_BYTES = int(os.getenv("MAX_REQUEST_BODY_BYTES", str(64 * 1024 *
 _THREAD_OFFLOAD_BYTES = 256 * 1024
 
 
+class _RequestBodyTooLarge(HTTPException):
+    def __init__(self):
+        super().__init__(status_code=413, detail="Request body too large")
+
+
 def _decode_asgi_headers(headers: list) -> dict[str, str]:
     return {
         k.decode("latin-1", errors="ignore").lower(): v.decode("latin-1", errors="ignore")
@@ -215,6 +220,38 @@ class StatsMiddleware:
             await self.app(scope, receive, send)
             return
 
+        received_bytes = 0
+        exceeded = False
+        response_started = False
+
+        async def limited_receive() -> Message:
+            nonlocal received_bytes, exceeded
+            if exceeded:
+                raise _RequestBodyTooLarge()
+            message = await receive()
+            if message["type"] == "http.request":
+                received_bytes += len(message.get("body", b""))
+                if received_bytes > MAX_REQUEST_BODY_BYTES:
+                    exceeded = True
+                    raise _RequestBodyTooLarge()
+            return message
+
+        async def limited_send(message: Message) -> None:
+            nonlocal response_started
+            if exceeded and not response_started:
+                raise _RequestBodyTooLarge()
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self._handle_http(scope, limited_receive, limited_send)
+        except _RequestBodyTooLarge:
+            if response_started:
+                raise
+            await openai_error_response("Request body too large", 413)(scope, receive, send)
+
+    async def _handle_http(self, scope: Scope, receive: Receive, send: Send) -> None:
         # 获取路径
         path = scope.get("path", "")
         method = scope.get("method", "GET")
@@ -648,6 +685,8 @@ class StatsMiddleware:
                     parsed_body = None
                 await self.app(scope, receive_wrapper, send_wrapper)
 
+            except _RequestBodyTooLarge:
+                raise
             except ValidationError as e:
                 logger.error(
                     "Invalid request body: %s, errors: %s",
