@@ -8,6 +8,7 @@
 
 import asyncio
 import json
+import re
 from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING
 
 import httpx
@@ -192,6 +193,38 @@ def filter_passthrough_headers(original_headers: Optional[Dict[str, str]],
 
 _filter_passthrough_headers = filter_passthrough_headers
 
+_MAX_SSE_EVENT_BUFFER_CHARS = 16 * 1024 * 1024
+_SSE_EVENT_END_RE = re.compile(r"\r?\n\r?\n")
+
+
+async def _iter_complete_sse_events(chunks):
+    pending: list[str] = []
+    size = 0
+    tail = ""
+    async for text in chunks:
+        if not text:
+            continue
+        window = tail + text
+        cut = 0
+        for match in _SSE_EVENT_END_RE.finditer(window):
+            cut = match.end()
+        cut -= len(tail)
+        if cut > 0:
+            pending.append(text[:cut])
+            yield "".join(pending)
+            text = text[cut:]
+            pending, size, tail = [], 0, ""
+            if not text:
+                continue
+        pending.append(text)
+        size += len(text)
+        tail = (tail + text)[-3:]
+        if size > _MAX_SSE_EVENT_BUFFER_CHARS:
+            yield "".join(pending)
+            pending, size = [], 0
+    if pending:
+        yield "".join(pending)
+
 
 async def fetch_passthrough_stream(
     client,
@@ -240,9 +273,11 @@ async def fetch_passthrough_stream(
             yield error_message            
             return
         
-        # aiter_text 由 httpx 内部处理 UTF-8 解码（含多字节字符边界），
-        # SSE 服务端通常在每个事件后 flush，因此每个 chunk 大概率是完整的 SSE 事件。
-        async for text in response.aiter_text():
+        content_type = (response.headers.get("content-type") or "").lower()
+        chunks = response.aiter_text()
+        if "text/event-stream" in content_type or "alt=sse" in (url or "").lower():
+            chunks = _iter_complete_sse_events(chunks)
+        async for text in chunks:
             if text:
                 text = await apply_response_path_interceptors(
                     text, engine or "passthrough", model or "", is_stream=True,

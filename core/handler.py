@@ -860,8 +860,8 @@ class ModelRequestHandler:
                     full_error = str(e)
 
                 _secret_candidates = [
-                    locals().get("current_api"),
-                    locals().get("byok_real_key"),
+                    self.request_info_getter().get("_used_api_key"),
+                    byok_real_key,
                 ]
                 full_error = scrub_sensitive_error_text(full_error, _secret_candidates)
 
