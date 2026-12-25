@@ -33,6 +33,14 @@ export const calculateSpeed = (log: LogEntry): { speed: string; color: string } 
   return { speed: speed.toFixed(1), color };
 };
 
+// Token 紧凑格式化（列表扫视用 K/M 缩写，hover title 保留精确整数）
+export const formatCompactTokens = (n?: number): string => {
+  const val = n || 0;
+  if (val >= 1_000_000) return `${(val / 1_000_000).toFixed(2)}M`;
+  if (val >= 1_000) return `${(val / 1_000).toFixed(val >= 10_000 ? 1 : 2)}K`;
+  return String(val);
+};
+
 export const formatTimestamp = (ts: string): string => {
   try {
     const date = new Date(ts);

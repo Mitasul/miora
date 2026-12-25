@@ -48,6 +48,13 @@ import {
 import { AdminQuotaEditorSection } from './admin/AdminQuotaEditorSection';
 import { AdminKeyListSection } from './admin/AdminKeyListSection';
 import {
+  KeyPeriodUsage,
+  KeySortDir,
+  KeySortField,
+  KeyUsageMap,
+  sha256Hex16,
+} from './admin/keyUsage';
+import {
   AddCreditsDialog,
   BranchUsageSheet,
   FetchModelsDialog,
@@ -85,6 +92,12 @@ export default function Admin() {
   const [analyticsOpen, setAnalyticsOpen] = useState(false);
   const [analyticsMounted, setAnalyticsMounted] = useState(false);
   const [branchUsageKey, setBranchUsageKey] = useState<ApiKeyData | null>(null);
+const [keyUsageMap, setKeyUsageMap] = useState<KeyUsageMap>({});
+const [searchQuery, setSearchQuery] = useState('');
+const [filterGroup, setFilterGroup] = useState('');
+const [filterStatus, setFilterStatus] = useState<'' | 'enabled' | 'disabled'>('');
+const [sortField, setSortField] = useState<KeySortField>('default');
+const [sortDir, setSortDir] = useState<KeySortDir>('desc');
 
   // Edit Sheet
   const [isSheetOpen, setIsSheetOpen] = useState(false);
@@ -102,6 +115,7 @@ export default function Admin() {
   const [formExcludedChannels, setFormExcludedChannels] = useState<string[]>([]);
   const [formExcludedModels, setFormExcludedModels] = useState<string[]>([]);
   const [formIpBlacklistText, setFormIpBlacklistText] = useState('');
+const [formRemark, setFormRemark] = useState('');
   const [formEnabledPlugins, setFormEnabledPlugins] = useState<EnabledPluginValue[]>([]);
   const [formBasePreferences, setFormBasePreferences] = useState<Record<string, unknown>>({});
   const [formPluginPreferenceOverrides, setFormPluginPreferenceOverrides] = useState<Record<string, unknown>>({});
@@ -174,6 +188,40 @@ export default function Admin() {
             : [],
         );
       }
+
+      // 异步非阻塞拉取各 Key 今日与近 30 天用量快照（key_hash 关联，纯前端 sha256 前 16 hex）
+      const tzOffset = -new Date().getTimezoneOffset();
+      Promise.all([
+        apiFetch(`/v1/stats/dashboard_overview?range_key=today&tz_offset_minutes=${tzOffset}&recent_limit=10&include_heatmap=false`, { headers }).catch(() => null),
+        apiFetch(`/v1/stats/dashboard_overview?range_key=30d&tz_offset_minutes=${tzOffset}&recent_limit=10&include_heatmap=false`, { headers }).catch(() => null),
+      ]).then(async ([todayRes, d30Res]) => {
+        const nextUsage: KeyUsageMap = {};
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const parseRows = (rows: any[], period: 'today' | 'days30') => {
+          for (const row of rows || []) {
+            const kh = String(row?.key_hash || '').trim().toLowerCase();
+            if (!kh) continue;
+            if (!nextUsage[kh]) nextUsage[kh] = {};
+            const entry: KeyPeriodUsage = {
+              requests: Number(row.requests || 0),
+              totalTokens: Number(row.total_tokens || 0),
+              costUsd: Number(row.cost_usd || 0),
+              successRate: Number(row.success_rate ?? 0),
+              lastUsed: row.last_used || null,
+            };
+            nextUsage[kh][period] = entry;
+          }
+        };
+        if (todayRes?.ok) {
+          const td = await todayRes.json().catch(() => null);
+          if (td?.key_breakdown) parseRows(td.key_breakdown, 'today');
+        }
+        if (d30Res?.ok) {
+          const d30 = await d30Res.json().catch(() => null);
+          if (d30?.key_breakdown) parseRows(d30.key_breakdown, 'days30');
+        }
+        setKeyUsageMap(nextUsage);
+      }).catch(() => {});
     } catch (err) {
       console.error('Failed to load API keys:', err);
     } finally {
@@ -384,6 +432,7 @@ export default function Admin() {
             : [],
         );
         setFormIpBlacklistText(formatIpBlacklistText(source.ip_blacklist));
+        setFormRemark(typeof source.preferences?.remark === 'string' ? source.preferences.remark : '');
         setFormEnabledPlugins(
           Array.isArray(source.preferences?.enabled_plugins) ? [...source.preferences.enabled_plugins] : [],
         );
@@ -399,6 +448,7 @@ export default function Admin() {
         setFormExcludedChannels([]);
         setFormExcludedModels([]);
         setFormIpBlacklistText('');
+        setFormRemark('');
         setFormEnabledPlugins([]);
         setFormBasePreferences({});
       }
@@ -594,6 +644,11 @@ export default function Admin() {
     } else {
       delete prefs.enabled_plugins;
     }
+    if (formRemark.trim()) {
+      prefs.remark = formRemark.trim();
+    } else {
+      delete prefs.remark;
+    }
     target.preferences = prefs;
     if (formParentId) {
       delete prefs.credits;
@@ -604,6 +659,10 @@ export default function Admin() {
       if (overrideFields.has('preferences.excluded_models')) prefs.excluded_models ??= [];
       if (overrideFields.has('preferences.enabled_plugins')) prefs.enabled_plugins ??= [];
       target = retainKeyOverrides(target, overrideFields);
+      if (formRemark.trim()) {
+        target.preferences ??= {};
+        target.preferences.remark = formRemark.trim();
+      }
     }
 
     try {
@@ -995,6 +1054,90 @@ export default function Admin() {
     </InheritedKeyField>
   );
 
+  // ── 搜索 / 筛选 / 排序（纯前端，默认保持树状层级顺序） ──
+  const availableKeyGroups = useMemo(() => {
+    const s = new Set<string>();
+    keys.forEach(k => {
+      const gs = k.groups || (k.group ? [k.group] : ['default']);
+      gs.forEach(g => s.add(g));
+    });
+    return Array.from(s).sort();
+  }, [keys]);
+
+  const toggleSort = (field: Exclude<KeySortField, 'default'>) => {
+    if (sortField !== field) {
+      setSortField(field);
+      setSortDir(field === 'name' ? 'asc' : 'desc');
+    } else if (sortDir === (field === 'name' ? 'asc' : 'desc')) {
+      setSortDir(field === 'name' ? 'desc' : 'asc');
+    } else {
+      setSortField('default');
+    }
+  };
+
+  const resetSort = useCallback(() => setSortField('default'), []);
+  const clearFilters = useCallback(() => {
+    setSearchQuery('');
+    setFilterGroup('');
+    setFilterStatus('');
+  }, []);
+
+  const hasActiveFilters = Boolean(searchQuery.trim() || filterGroup || filterStatus);
+
+  const visibleRows = useMemo(() => {
+    const kw = searchQuery.trim().toLowerCase();
+    const filtered = treeRows.filter(({ key: keyObj }) => {
+      const isEnabled = keyObj.enabled !== false && (keyStates[keyObj.api]?.enabled ?? true);
+      if (filterStatus === 'enabled' && !isEnabled) return false;
+      if (filterStatus === 'disabled' && isEnabled) return false;
+
+      const groups = keyObj.groups || (keyObj.group ? [keyObj.group] : ['default']);
+      if (filterGroup && !groups.includes(filterGroup)) return false;
+
+      if (kw) {
+        const name = (keyObj.name || keyObj.preferences?.name || '').toLowerCase();
+        const api = (keyObj.api || '').toLowerCase();
+        const role = (keyObj.role || 'user').toLowerCase();
+        const remark = String(keyObj.preferences?.remark || '').toLowerCase();
+        const models = (keyObj.model || []).join(' ').toLowerCase();
+        const grpStr = groups.join(' ').toLowerCase();
+        if (!name.includes(kw) && !api.includes(kw) && !role.includes(kw) && !remark.includes(kw) && !models.includes(kw) && !grpStr.includes(kw)) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    if (sortField === 'default') return filtered;
+
+    // 排序模式下拍平层级（depth=0），避免树状缩进干扰排序结果阅读
+    const sorted = [...filtered].map(row => ({ ...row, depth: 0 }));
+    sorted.sort((a, b) => {
+      let cmp = 0;
+      if (sortField === 'name') {
+        const na = a.key.name || a.key.preferences?.name || '';
+        const nb = b.key.name || b.key.preferences?.name || '';
+        cmp = na.localeCompare(nb, 'zh-CN');
+      } else if (sortField === 'usage') {
+        const ua = keyUsageMap[sha256Hex16(a.key.api)]?.days30;
+        const ub = keyUsageMap[sha256Hex16(b.key.api)]?.days30;
+        const sa = (ua?.costUsd || 0) * 1_000_000 + (ua?.totalTokens || 0) / 1000 + (ua?.requests || 0);
+        const sb = (ub?.costUsd || 0) * 1_000_000 + (ub?.totalTokens || 0) / 1000 + (ub?.requests || 0);
+        cmp = sa - sb;
+      } else if (sortField === 'status') {
+        const ea = a.key.enabled !== false && (keyStates[a.key.api]?.enabled ?? true) ? 1 : 0;
+        const eb = b.key.enabled !== false && (keyStates[b.key.api]?.enabled ?? true) ? 1 : 0;
+        cmp = ea - eb;
+      } else if (sortField === 'created') {
+        const ta = new Date(keyStates[a.key.api]?.created_at || 0).getTime() || 0;
+        const tb = new Date(keyStates[b.key.api]?.created_at || 0).getTime() || 0;
+        cmp = ta - tb;
+      }
+      return sortDir === 'asc' ? cmp : -cmp;
+    });
+    return sorted;
+  }, [treeRows, searchQuery, filterGroup, filterStatus, sortField, sortDir, keyStates, keyUsageMap]);
+
   return (
     <div className="space-y-6 animate-in fade-in duration-500 font-sans">
       {/* Header */}
@@ -1035,9 +1178,23 @@ export default function Admin() {
       <AdminKeyListSection
         loading={loading}
         keys={keys}
-        treeRows={treeRows}
+        treeRows={visibleRows}
         collapsedKeys={collapsedKeys}
         keyStates={keyStates}
+        keyUsageMap={keyUsageMap}
+        sortField={sortField}
+        sortDir={sortDir}
+        hasActiveFilters={hasActiveFilters}
+        searchQuery={searchQuery}
+        filterGroup={filterGroup}
+        filterStatus={filterStatus}
+        availableKeyGroups={availableKeyGroups}
+        onSearchQueryChange={setSearchQuery}
+        onFilterGroupChange={setFilterGroup}
+        onFilterStatusChange={setFilterStatus}
+        onToggleSort={toggleSort}
+        onResetSort={resetSort}
+        onClearFilters={clearFilters}
         quotaStates={quotaStates}
         onToggleCollapsed={toggleCollapsed}
         onOpenSheet={openSheet}
@@ -1116,6 +1273,17 @@ export default function Admin() {
                     className="w-full bg-background border border-border focus:border-primary px-3 py-2 rounded-lg text-sm text-foreground"
                   />
                   <p className="text-xs text-muted-foreground mt-1">包含 &apos;admin&apos; 的 Key 将被视为管理 Key</p>
+                </div>
+
+                <div>
+                  <label className="text-sm font-medium text-foreground mb-1.5 block">备注描述</label>
+                  <textarea
+                    value={formRemark}
+                    onChange={e => setFormRemark(e.target.value)}
+                    placeholder="可选：填写分发对象、用途说明或到期约定（支持多行换行展示）"
+                    rows={2}
+                    className="w-full bg-background border border-border focus:border-primary px-3 py-2 rounded-lg text-sm text-foreground resize-y outline-none"
+                  />
                 </div>
 
                 <div className="border-t border-border pt-3">
