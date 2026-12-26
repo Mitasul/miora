@@ -10,7 +10,7 @@ Claude 方言
 
 import json
 import asyncio
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from core.json_utils import json_loads, json_dumps_text
 from core.models import RequestModel, Message, ContentItem
@@ -51,6 +51,26 @@ def _claude_blocks_to_content_items(blocks: List[Dict[str, Any]]) -> List[Conten
                     )
                 )
     return items
+
+
+def _split_tool_result_content(content: Any) -> Tuple[str, List[ContentItem]]:
+    """把 tool_result 的 content 拆成 tool 消息的文本，和要挪到下一条 user 消息的图片。"""
+    if not isinstance(content, list):
+        return str(content or ""), []
+    texts: List[str] = []
+    image_blocks: List[Dict[str, Any]] = []
+    for block in content:
+        if isinstance(block, str):
+            texts.append(block)
+        elif isinstance(block, dict):
+            btype = block.get("type")
+            if btype == "text":
+                texts.append(block.get("text", ""))
+            elif btype == "image":
+                image_blocks.append(block)
+            elif "text" in block:
+                texts.append(str(block["text"]))
+    return "\n".join(texts), _claude_blocks_to_content_items(image_blocks)
 
 
 def _parse_claude_tools(native_body: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
@@ -181,37 +201,29 @@ async def parse_claude_request(
 
                 # tool_result -> tool role messages
                 if tool_result_blocks:
+                    # tool_result 里的图片（如 Claude Code 的 Read 读图）挪到所有 tool 消息之后的
+                    # 一条 user 消息里：
+                    # - 不留在 tool 消息里：OpenAI 兼容的 tool 消息只收文本，
+                    #   openai_channel.serialize_tool_message_content 会把非文本内容转成 JSON 字符串；
+                    # - 不在每条 tool 消息后各插一条 user 消息：同一轮的 tool 消息必须连续。
+                    followup_items: List[ContentItem] = []
                     for tr in tool_result_blocks:
                         tool_use_id = tr.get("tool_use_id") or tr.get("toolUseId")
-                        tr_content = tr.get("content") or ""
-                        # 如果是列表（多块内容），提取所有文本内容
-                        if isinstance(tr_content, list):
-                            text_acc = []
-                            for block in tr_content:
-                                if isinstance(block, dict):
-                                    if block.get("type") == "text":
-                                        text_acc.append(block.get("text", ""))
-                                    elif "text" in block:
-                                        text_acc.append(str(block["text"]))
-                                elif isinstance(block, str):
-                                    text_acc.append(block)
-                            tr_content = "\n".join(text_acc)
-
-                        messages.append(
-                            Message(
-                                role="tool",
-                                content=str(tr_content),
-                                tool_call_id=tool_use_id,
+                        text, image_items = _split_tool_result_content(tr.get("content"))
+                        if image_items:
+                            followup_items.append(
+                                ContentItem(type="text", text=f"[Image from tool call {tool_use_id}]")
                             )
-                        )
-                    # 若同一条消息里还有文本，则追加一个 user/assistant 文本消息
-                    if text_blocks or other_blocks:
-                        items = _claude_blocks_to_content_items(text_blocks + other_blocks)
-                        if items:
-                            if len(items) == 1 and items[0].type == "text":
-                                messages.append(Message(role=role, content=items[0].text or ""))
-                            else:
-                                messages.append(Message(role=role, content=items))
+                            followup_items.extend(image_items)
+                            text = text or "[Image attached in the next message]"
+                        messages.append(Message(role="tool", content=text, tool_call_id=tool_use_id))
+                    # 同一条消息里的文本等其他块，和工具结果的图片一起放进这条 user/assistant 消息
+                    items = followup_items + _claude_blocks_to_content_items(text_blocks + other_blocks)
+                    if items:
+                        if len(items) == 1 and items[0].type == "text":
+                            messages.append(Message(role=role, content=items[0].text or ""))
+                        else:
+                            messages.append(Message(role=role, content=items))
                     continue
 
                 # tool_use -> assistant tool_calls message（content 置空）
